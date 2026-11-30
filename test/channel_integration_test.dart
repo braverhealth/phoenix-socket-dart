@@ -244,25 +244,21 @@ void main() {
       'and that have not recovered yet',
       () async {
         final socket = PhoenixSocket(addr);
+        addTearDown(socket.dispose);
 
         await socket.connect();
 
         final channel1 = socket.addChannel(topic: 'channel1');
         await channel1.join().future;
 
+        final socketClosed = socket.closeStream.first;
         await haltProxy();
+        await socketClosed;
 
-        final Completer<Object> errorCompleter = Completer();
-        runZonedGuarded(() async {
-          try {
-            final push = channel1.push('hello!', {'foo': 'bar'});
-            await push.future;
-          } catch (err) {
-            errorCompleter.complete(err);
-          }
-        }, (error, stack) {});
-
-        expect(await errorCompleter.future, isA<ChannelClosedError>());
+        expect(
+          () => channel1.push('hello!', {'foo': 'bar'}),
+          throwsA(isA<ChannelClosedError>()),
+        );
       },
       timeout: Timeout(
         Duration(seconds: 5),
