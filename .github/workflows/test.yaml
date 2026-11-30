@@ -5,25 +5,13 @@ on:
     paths:
       - "lib/**"
       - "test/**"
+      - "example/backend/**"
       - ".github/workflows/test.yaml"
 
 jobs:
   test:
     timeout-minutes: 10
     runs-on: ubuntu-latest
-
-    services:
-      backend:
-        image: braverhq/phoenix-dart-server
-        ports:
-          - 4001:4001
-          - 4002:4002
-
-      proxy:
-        image: ghcr.io/shopify/toxiproxy
-        ports:
-          - 8474:8474
-          - 4004:4004
 
     steps:
       - name: Setup Dart
@@ -43,5 +31,20 @@ jobs:
           dart analyze --fatal-infos lib/
           dart analyze test/
 
+      - name: Start the test backend and proxy
+        working-directory: example/backend
+        run: |
+          docker compose up --build --detach
+          for endpoint in http://127.0.0.1:4001/ http://127.0.0.1:4002/ http://127.0.0.1:8474/proxies; do
+            curl --silent --show-error --retry 15 --retry-all-errors --retry-delay 1 \
+              --max-time 5 --output /dev/null "$endpoint"
+          done
+          docker compose exec -T backend sh -c 'test "$(id -u)" -ne 0'
+
       - name: Run tests
         run: dart run test
+
+      - name: Show fixture logs on failure
+        if: failure()
+        working-directory: example/backend
+        run: docker compose logs

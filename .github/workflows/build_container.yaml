@@ -1,7 +1,8 @@
 name: ci-build-container
 
 on:
-  pull_request:
+  push:
+    branches: [master]
     paths:
       - "example/backend/**"
       - ".github/workflows/build_container.yaml"
