@@ -97,20 +97,24 @@ void main() {
       );
     });
 
-    test('an explicit reconnect rejoins previously joined channels', () async {
-      final socket = PhoenixSocket(addr);
-      addTearDown(socket.dispose);
-      await socket.connect();
-      final channel = socket.addChannel(topic: 'channel1');
-      await channel.join().future;
-      final ref = channel.joinRef;
-      final joinedAgain = channel.messages
-          .firstWhere((m) => m.event.isChannelReply && m.ref != ref);
-      socket.close(null, null, true);
-      await joinedAgain;
-      final response = await channel.push('hello!', {'foo': 'again'}).future;
-      expect(response.response, {'name': 'again'});
-    });
+    for (final immediately in [true, false]) {
+      test('reconnect rejoins channels (immediate connect = $immediately)',
+          () async {
+        final socket = PhoenixSocket(addr);
+        addTearDown(socket.dispose);
+        await socket.connect();
+        final channel = socket.addChannel(topic: 'channel1');
+        await channel.join().future;
+        final ref = channel.joinRef;
+        final joinedAgain = channel.messages
+            .firstWhere((m) => m.event.isChannelReply && m.ref != ref);
+        socket.close(null, null, true);
+        if (immediately) await socket.connect();
+        await joinedAgain;
+        final response = await channel.push('hello!', {'foo': 'again'}).future;
+        expect(response.response, {'name': 'again'});
+      });
+    }
 
     test('reconnection delay', () async {
       final socket = PhoenixSocket('ws://example.com/random-addr',

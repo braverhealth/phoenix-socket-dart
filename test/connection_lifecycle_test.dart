@@ -173,6 +173,65 @@ void main() {
     expect(opens, 1);
   });
 
+  test('an explicit connect lets the previous socket finish closing', () async {
+    final socket = create();
+    await socket.connect();
+    final old = lastStream;
+    final order = <String>[];
+    socket.closeStream.listen((_) => order.add('close'));
+    socket.openStream.skip(1).listen((_) => order.add('open'));
+    socket.close(null, null, true);
+    await socket.connect();
+    await old.close();
+    expect(order, ['close', 'open']);
+    expect(socket.isConnected, isTrue);
+  });
+
+  test('a slow parameter provider does not end automatic retries', () async {
+    final stalled = Completer<Map<String, String>>();
+    var calls = 0;
+    final socket = create(PhoenixSocketOptions(
+      dynamicParams: () async {
+        if (++calls == 2) return stalled.future;
+        return {};
+      },
+      timeout: const Duration(milliseconds: 100),
+      reconnectDelays: const [Duration.zero],
+    ));
+    await socket.connect();
+    final reopened = socket.openStream.skip(1).first;
+    final failure = socket.errorStream.first;
+    await lastStream.close();
+    expect((await failure).error, isA<TimeoutException>());
+    await reopened;
+    stalled.complete({});
+    expect(opens, 2);
+    expect(calls, 3);
+  });
+
+  test('a failed initial heartbeat releases its reply and emits close',
+      () async {
+    final socket = PhoenixSocket(
+      'ws://localhost/socket/websocket',
+      socketOptions: PhoenixSocketOptions(
+        heartbeatTimeout: const Duration(milliseconds: 20),
+        reconnectDelays: const [],
+      ),
+      webSocketChannelFactory: (uri) {
+        final ws = transport(uri);
+        final sink = ws.sink;
+        when(sink.add(any)).thenAnswer((_) {});
+        return ws;
+      },
+    );
+    addTearDown(socket.dispose);
+    final closed = socket.closeStream.first;
+    expect(await socket.connect(), isNull);
+    await closed;
+    await expectLater(
+        socket.waitForMessage(Message.heartbeat('0')), throwsArgumentError);
+  });
+
   for (final phase in [
     'retry delay',
     'transport readiness',

@@ -189,6 +189,11 @@ class PhoenixSocket {
     if (_disposed) {
       throw StateError('PhoenixSocket cannot connect after being disposed.');
     }
+    if (_socketState == SocketState.closing) {
+      // Finish detaching the old transport before its replacement takes over.
+      _shouldReconnect = true;
+      _onSocketClosed();
+    }
     if (_connecting != null) {
       _endRetryDelay();
       return _connecting!.future;
@@ -235,9 +240,20 @@ class PhoenixSocket {
           _retryWait = null;
           if (_disposed) return;
         }
-        final uri = await _waitForSetup(_buildMountPoint(_endpoint, _options));
-        if (uri == null || _disposed) return;
-        _mountPoint = uri;
+        try {
+          final uri =
+              await _waitForSetup(_buildMountPoint(_endpoint, _options));
+          if (uri == null || _disposed) return;
+          _mountPoint = uri;
+        } on TimeoutException catch (error, stack) {
+          if (!retry) rethrow;
+          if (_disposed) return;
+          _reconnectAttempts++;
+          _stateStreamController.add(
+            PhoenixSocketErrorEvent(error: error, stacktrace: stack),
+          );
+          continue;
+        }
 
         if (await _open() && isConnected) {
           _stateStreamController.add(PhoenixSocketOpenEvent());
@@ -264,7 +280,7 @@ class PhoenixSocket {
           ? _webSocketChannelFactory!(_mountPoint)
           : WebSocketChannel.connect(_mountPoint);
 
-      ws.stream.where(_shouldPipeMessage).listen(
+      ws.stream.where((data) => _ws == ws && _shouldPipeMessage(data)).listen(
         _onSocketData,
         cancelOnError: true,
         onError: (Object error, StackTrace stack) {
@@ -281,9 +297,7 @@ class PhoenixSocket {
 
       _logger.finest('Waiting for initial heartbeat roundtrip');
       if (await _sendHeartbeat(ignorePreviousHeartbeat: true)) return true;
-      _closeSink();
-      _ws = null;
-      _socketState = SocketState.closed;
+      if (_ws == ws) _onSocketClosed();
     } catch (error, stack) {
       // The stream may already have reported the same failure as ready.
       if (_socketState != SocketState.closed) _onSocketError(error, stack);
@@ -539,6 +553,7 @@ class PhoenixSocket {
 
       return false;
     } catch (err, stacktrace) {
+      if (_disposed) return false;
       _logger.severe(
         '[phoenix_socket] Heartbeat message failed',
         err,
@@ -638,6 +653,7 @@ class PhoenixSocket {
       dispose();
       return;
     }
+    _nextHeartbeatRef = null;
     // A requested reconnect also needs to release the first heartbeat and
     // mark joined channels for rejoin on the next open event.
     _socketState = SocketState.closed;
