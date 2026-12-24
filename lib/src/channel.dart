@@ -147,6 +147,7 @@ class PhoenixChannel {
     }
 
     _joinPush.cancelTimeout();
+    _leavePush?.cancelTimeout();
 
     _controller.close();
     _waiters.clear();
@@ -187,17 +188,23 @@ class PhoenixChannel {
     }
   }
 
+  static const _cancelled = PushResponse(
+    status: 'error',
+    response: {'reason': 'left channel'},
+  );
+
   /// Leave this channel.
   ///
   /// A pending join and unsent pushes receive an error response.
   Push leave({Duration? timeout}) {
+    if (_leavePush != null) return _leavePush!;
     _joinPush.cancelTimeout();
     _rejoinTimer?.cancel();
 
     final prevState = _state;
     _state = PhoenixChannelState.leaving;
 
-    final currentLeavePush = _leavePush ??= Push(
+    final currentLeavePush = _leavePush = Push(
       this,
       event: PhoenixChannelEvent.leave,
       payload: () => {},
@@ -206,17 +213,14 @@ class PhoenixChannel {
 
     final joining = prevState == PhoenixChannelState.joining;
     if (joining || prevState == PhoenixChannelState.errored) {
-      const cancelled = PushResponse(
-        status: 'error',
-        response: {'reason': 'left channel'},
-      );
       // A late join reply must not overwrite the cancellation.
       if (joining) _waiters.remove(_joinPush.replyEvent);
-      if (joining || !_joinPush.sent) _joinPush.trigger(cancelled);
-      for (final push in pushBuffer) {
-        push.trigger(cancelled);
-      }
+      final queued = pushBuffer.toList();
       pushBuffer.clear();
+      if (joining || !_joinPush.sent) _joinPush.trigger(_cancelled);
+      for (final push in queued) {
+        push.trigger(_cancelled);
+      }
     }
 
     // A join in flight can still succeed on the server. Send its matching
@@ -299,7 +303,9 @@ class PhoenixChannel {
       timeout: newTimeout ?? _timeout,
     );
 
-    if (canPush) {
+    if (_state == PhoenixChannelState.leaving) {
+      pushEvent.trigger(_cancelled);
+    } else if (canPush) {
       _logger.finest(() => 'Sending out push ${pushEvent.ref}');
       pushEvent.send();
     } else {
@@ -407,6 +413,13 @@ class PhoenixChannel {
   }
 
   void _onMessage(Message message) {
+    if (_state == PhoenixChannelState.leaving &&
+        (message.event == PhoenixChannelEvent.close ||
+            message.event == PhoenixChannelEvent.error)) {
+      close();
+      _leavePush!.trigger(const PushResponse(status: 'ok'));
+      return;
+    }
     if (message.event == PhoenixChannelEvent.close) {
       _logger.finer('Closing channel $topic');
       _rejoinTimer?.cancel();
