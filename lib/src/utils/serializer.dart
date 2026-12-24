@@ -24,18 +24,17 @@ class BinaryDecoder {
   /// Returns a [Uint8List] containing the encoded message with header and payload.
   ///
   /// Throws [ArgumentError] if the message payload is not a [Uint8List].
+  /// Throws [RangeError] if any header field exceeds 255 UTF-8 bytes.
   static Uint8List binaryEncode(Message message) {
     if (message.payload is! Uint8List) {
       throw ArgumentError(
           'Message payload must be Uint8List for binary encoding');
     }
 
-    final joinRefBytes =
-        message.joinRef != null ? utf8.encode(message.joinRef!) : Uint8List(0);
-    final refBytes =
-        message.ref != null ? utf8.encode(message.ref!) : Uint8List(0);
-    final topicBytes = utf8.encode(message.topic ?? '');
-    final eventBytes = utf8.encode(message.event.value);
+    final joinRefBytes = _encodeField(message.joinRef, 'join_ref');
+    final refBytes = _encodeField(message.ref, 'ref');
+    final topicBytes = _encodeField(message.topic, 'topic');
+    final eventBytes = _encodeField(message.event.value, 'event');
     final payload = message.payload as Uint8List;
 
     final metaLength = BinaryDecoder.metaLength +
@@ -44,30 +43,31 @@ class BinaryDecoder {
         topicBytes.length +
         eventBytes.length;
 
-    final header = Uint8List(BinaryDecoder.headerLength + metaLength);
-    final view = ByteData.view(header.buffer);
+    final frame = Uint8List(headerLength + metaLength + payload.length);
     var offset = 0;
+    frame[offset++] = kinds['push']!;
+    frame[offset++] = joinRefBytes.length;
+    frame[offset++] = refBytes.length;
+    frame[offset++] = topicBytes.length;
+    frame[offset++] = eventBytes.length;
 
-    view.setUint8(offset++, kinds['push']!);
-    view.setUint8(offset++, joinRefBytes.length);
-    view.setUint8(offset++, refBytes.length);
-    view.setUint8(offset++, topicBytes.length);
-    view.setUint8(offset++, eventBytes.length);
-
-    header.setAll(offset, joinRefBytes);
+    frame.setAll(offset, joinRefBytes);
     offset += joinRefBytes.length;
-    header.setAll(offset, refBytes);
+    frame.setAll(offset, refBytes);
     offset += refBytes.length;
-    header.setAll(offset, topicBytes);
+    frame.setAll(offset, topicBytes);
     offset += topicBytes.length;
-    header.setAll(offset, eventBytes);
+    frame.setAll(offset, eventBytes);
     offset += eventBytes.length;
+    frame.setAll(offset, payload);
+    return frame;
+  }
 
-    final combined = Uint8List(header.length + payload.length);
-    combined.setAll(0, header);
-    combined.setAll(header.length, payload);
-
-    return combined;
+  static List<int> _encodeField(String? value, String name) {
+    final bytes = utf8.encode(value ?? '');
+    // The protocol reserves a single byte for each field length.
+    RangeError.checkValueInInterval(bytes.length, 0, 255, name);
+    return bytes;
   }
 
   /// Decodes a binary message received from a websocket into a map of message components.
@@ -77,7 +77,7 @@ class BinaryDecoder {
   ///
   /// Throws [Exception] if the message kind is unknown.
   static Map<String, dynamic> binaryDecode(Uint8List buffer) {
-    ByteData view = ByteData.view(buffer.buffer);
+    final view = ByteData.sublistView(buffer);
     int kind = view.getUint8(0);
 
     switch (kind) {
@@ -103,13 +103,13 @@ class BinaryDecoder {
     int eventSize = view.getUint8(3);
     int offset = headerLength + metaLength - 1; // pushes have no ref
 
-    String joinRef = utf8.decode(buffer.sublist(offset, offset + joinRefSize));
+    String joinRef = utf8.decoder.convert(buffer, offset, offset + joinRefSize);
     offset += joinRefSize;
 
-    String topic = utf8.decode(buffer.sublist(offset, offset + topicSize));
+    String topic = utf8.decoder.convert(buffer, offset, offset + topicSize);
     offset += topicSize;
 
-    String event = utf8.decode(buffer.sublist(offset, offset + eventSize));
+    String event = utf8.decoder.convert(buffer, offset, offset + eventSize);
     offset += eventSize;
 
     Uint8List data = buffer.sublist(offset);
@@ -135,16 +135,16 @@ class BinaryDecoder {
     int eventSize = view.getUint8(4);
     int offset = headerLength + metaLength;
 
-    String joinRef = utf8.decode(buffer.sublist(offset, offset + joinRefSize));
+    String joinRef = utf8.decoder.convert(buffer, offset, offset + joinRefSize);
     offset += joinRefSize;
 
-    String ref = utf8.decode(buffer.sublist(offset, offset + refSize));
+    String ref = utf8.decoder.convert(buffer, offset, offset + refSize);
     offset += refSize;
 
-    String topic = utf8.decode(buffer.sublist(offset, offset + topicSize));
+    String topic = utf8.decoder.convert(buffer, offset, offset + topicSize);
     offset += topicSize;
 
-    String event = utf8.decode(buffer.sublist(offset, offset + eventSize));
+    String event = utf8.decoder.convert(buffer, offset, offset + eventSize);
     offset += eventSize;
 
     Uint8List data = buffer.sublist(offset);
@@ -170,10 +170,10 @@ class BinaryDecoder {
     int eventSize = view.getUint8(2);
     int offset = headerLength + 2;
 
-    String topic = utf8.decode(buffer.sublist(offset, offset + topicSize));
+    String topic = utf8.decoder.convert(buffer, offset, offset + topicSize);
     offset += topicSize;
 
-    String event = utf8.decode(buffer.sublist(offset, offset + eventSize));
+    String event = utf8.decoder.convert(buffer, offset, offset + eventSize);
     offset += eventSize;
 
     Uint8List data = buffer.sublist(offset);
