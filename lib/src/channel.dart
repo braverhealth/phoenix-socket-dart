@@ -133,10 +133,11 @@ class PhoenixChannel {
   /// As a side effect, this method also remove this channel from
   /// the encompassing [PhoenixSocket].
   void close() {
-    if (_state == PhoenixChannelState.closed) {
+    if (_controller.isClosed) {
       return;
     }
     _state = PhoenixChannelState.closed;
+    _rejoinTimer?.cancel();
 
     for (final push in pushBuffer) {
       push.cancelTimeout();
@@ -203,6 +204,7 @@ class PhoenixChannel {
 
     if (!socket.isConnected || prevState != PhoenixChannelState.joined) {
       currentLeavePush.trigger(PushResponse(status: 'ok'));
+      close();
     } else {
       void onClose(PushResponse reply) {
         _onClose(reply);
