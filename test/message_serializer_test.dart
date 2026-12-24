@@ -93,6 +93,33 @@ void main() {
         expect(encoded, equals(expected));
       });
 
+      test('respects frame offsets and keeps the decoded payload independent',
+          () {
+        final topic = utf8.encode('café');
+        final bytes = Uint8List.fromList([
+          255, 255, // bytes before the frame
+          2, topic.length, 1, ...topic, ...utf8.encode('e'), 42,
+          255, // byte after the frame
+        ]);
+        final frame = Uint8List.sublistView(bytes, 2, bytes.length - 1);
+        final message = serializer.decode(frame);
+        frame.last = 0;
+        expect(message.topic, 'café');
+        expect(message.event.value, 'e');
+        expect(message.payload, [42]);
+      });
+
+      test('accepts a 255-byte field and rejects a 256-byte field', () {
+        Message push(String topic) => Message.binary(
+              topic: topic,
+              event: const PhoenixChannelEvent.custom('event'),
+              payload: Uint8List(0),
+            );
+        final frame = serializer.encode(push('a' * 255)) as Uint8List;
+        expect(frame[3], 255);
+        expect(() => serializer.encode(push('é' * 128)), throwsRangeError);
+      });
+
       test('decodes push', () {
         final List<int> message = [
           0, // push type
