@@ -280,6 +280,10 @@ class Push {
       if (response.event == replyEvent) {
         trigger(PushResponse.fromMessage(response));
       }
+    } else if (identical(this, _channel.leavePush) &&
+        !_channel.socket.isConnected) {
+      // After a disconnect, the server can no longer acknowledge this leave.
+      trigger(const PushResponse(status: 'ok'));
     } else if (event != PhoenixChannelEvent.join) {
       _logger.finest(
           () => "Completing with error: ${_responseCompleter.hashCode}");

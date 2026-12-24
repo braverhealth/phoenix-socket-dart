@@ -4,7 +4,6 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:logging/logging.dart';
-import 'package:phoenix_socket/src/utils/iterable_extensions.dart';
 import 'package:rxdart/rxdart.dart';
 import 'package:web_socket_channel/status.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
@@ -15,8 +14,6 @@ import 'exceptions.dart';
 import 'message.dart';
 import 'push.dart';
 import 'socket_options.dart';
-
-part '_stream_router.dart';
 
 /// State of a [PhoenixSocket].
 enum SocketState {
@@ -89,14 +86,13 @@ class PhoenixSocket {
   /// via the `loggerName` parameter in the constructor.
   final Logger _logger;
   final Map<String, Completer<Message>> _pendingMessages = {};
-  final Map<String, Stream<Message>> _topicStreams = {};
+  final Map<String, StreamController<Message>> _topicControllers = {};
 
   final BehaviorSubject<PhoenixSocketEvent> _stateStreamController =
       BehaviorSubject();
   final StreamController<dynamic> _receiveStreamController =
       StreamController.broadcast();
   final String _endpoint;
-  final StreamController<Message> _topicMessages = StreamController();
   final WebSocketChannel Function(Uri uri)? _webSocketChannelFactory;
 
   late Uri _mountPoint;
@@ -109,8 +105,6 @@ class PhoenixSocket {
   SocketState _socketState;
 
   WebSocketChannel? _ws;
-
-  _StreamRouter<Message>? _router;
 
   /// Stream of [PhoenixSocketOpenEvent] being produced whenever
   /// the connection is open.
@@ -156,16 +150,12 @@ class PhoenixSocket {
 
   bool _disposed = false;
 
-  _StreamRouter<Message> get _streamRouter =>
-      _router ??= _StreamRouter<Message>(_topicMessages.stream);
-
-  /// A stream yielding [Message] instances for a given topic.
+  /// Broadcasts live messages for [topic] until the channel or socket closes.
   ///
-  /// The [PhoenixChannel] for this topic may not be open yet, it'll still
-  /// eventually yield messages when the channel is open and it receives
-  /// messages.
-  Stream<Message> streamForTopic(String topic) => _topicStreams.putIfAbsent(
-      topic, () => _streamRouter.route((event) => event.topic == topic));
+  /// Listeners can subscribe before joining and resubscribe after cancelling.
+  Stream<Message> streamForTopic(String topic) => _topicControllers
+      .putIfAbsent(topic, () => StreamController<Message>.broadcast())
+      .stream;
 
   /// The string URL of the remote Phoenix server.
   String get endpoint => _endpoint;
@@ -306,8 +296,10 @@ class PhoenixSocket {
       channel.close();
     }
 
-    _topicMessages.close();
-    _topicStreams.clear();
+    for (final controller in _topicControllers.values) {
+      controller.close();
+    }
+    _topicControllers.clear();
 
     _stateStreamController.close();
     _receiveStreamController.close();
@@ -406,8 +398,9 @@ class PhoenixSocket {
   /// leaving the channel.
   void removeChannel(PhoenixChannel channel) {
     _logger.finer(() => 'Removing channel ${channel.topic}');
-    if (channels.remove(channel.topic) is PhoenixChannel) {
-      _topicStreams.remove(channel.topic);
+    if (identical(channels[channel.topic], channel)) {
+      channels.remove(channel.topic);
+      _topicControllers.remove(channel.topic)?.close();
     }
   }
 
@@ -539,9 +532,7 @@ class PhoenixSocket {
       }
     }
 
-    if (message.topic != null && message.topic!.isNotEmpty) {
-      _topicMessages.add(message);
-    }
+    _topicControllers[message.topic]?.add(message);
   }
 
   void _onSocketData(message) => onSocketDataCallback(message);

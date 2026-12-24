@@ -114,6 +114,30 @@ void main() {
       await completer.future;
     });
 
+    test('leaving while joining settles the join and queued pushes', () async {
+      final socket = PhoenixSocket(addr);
+      addTearDown(socket.dispose);
+      await socket.connect();
+
+      final channel = socket.addChannel(topic: 'channel1');
+      final join = channel.join();
+      final joined = join.future;
+      final queued = channel.push('hello!', {'foo': 'bar'}).future;
+      final left = channel.leave().future;
+      expect((await left).isOk, isTrue);
+      expect((await joined).isError, isTrue);
+      expect((await queued).isError, isTrue);
+      expect(join.hasReceived('error'), isTrue);
+      expect(channel.pushBuffer, isEmpty);
+      expect(channel.state, PhoenixChannelState.closed);
+      expect(socket.channels, isEmpty);
+
+      final next = socket.addChannel(topic: 'channel1');
+      expect((await next.join().future).isOk, isTrue);
+      expect((await next.push('hello!', {'foo': 'next'}).future).response,
+          {'name': 'next'});
+    });
+
     test('can join a channel requiring parameters', () async {
       final socket = PhoenixSocket(addr);
 

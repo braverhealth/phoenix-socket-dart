@@ -133,10 +133,11 @@ class PhoenixChannel {
   /// As a side effect, this method also remove this channel from
   /// the encompassing [PhoenixSocket].
   void close() {
-    if (_state == PhoenixChannelState.closed) {
+    if (_controller.isClosed) {
       return;
     }
     _state = PhoenixChannelState.closed;
+    _rejoinTimer?.cancel();
 
     for (final push in pushBuffer) {
       push.cancelTimeout();
@@ -146,6 +147,7 @@ class PhoenixChannel {
     }
 
     _joinPush.cancelTimeout();
+    _leavePush?.cancelTimeout();
 
     _controller.close();
     _waiters.clear();
@@ -186,23 +188,47 @@ class PhoenixChannel {
     }
   }
 
+  static const _cancelled = PushResponse(
+    status: 'error',
+    response: {'reason': 'left channel'},
+  );
+
   /// Leave this channel.
+  ///
+  /// A pending join and unsent pushes receive an error response.
   Push leave({Duration? timeout}) {
+    if (_leavePush != null) return _leavePush!;
     _joinPush.cancelTimeout();
     _rejoinTimer?.cancel();
 
     final prevState = _state;
     _state = PhoenixChannelState.leaving;
 
-    final currentLeavePush = _leavePush ??= Push(
+    final currentLeavePush = _leavePush = Push(
       this,
       event: PhoenixChannelEvent.leave,
       payload: () => {},
       timeout: timeout ?? _timeout,
     );
 
-    if (!socket.isConnected || prevState != PhoenixChannelState.joined) {
+    final joining = prevState == PhoenixChannelState.joining;
+    if (joining || prevState == PhoenixChannelState.errored) {
+      // A late join reply must not overwrite the cancellation.
+      if (joining) _waiters.remove(_joinPush.replyEvent);
+      final queued = pushBuffer.toList();
+      pushBuffer.clear();
+      if (joining || !_joinPush.sent) _joinPush.trigger(_cancelled);
+      for (final push in queued) {
+        push.trigger(_cancelled);
+      }
+    }
+
+    // A join in flight can still succeed on the server. Send its matching
+    // leave and keep routing replies until the server acknowledges it.
+    if (!socket.isConnected ||
+        (!joining && prevState != PhoenixChannelState.joined)) {
       currentLeavePush.trigger(PushResponse(status: 'ok'));
+      close();
     } else {
       void onClose(PushResponse reply) {
         _onClose(reply);
@@ -277,7 +303,9 @@ class PhoenixChannel {
       timeout: newTimeout ?? _timeout,
     );
 
-    if (canPush) {
+    if (_state == PhoenixChannelState.leaving) {
+      pushEvent.trigger(_cancelled);
+    } else if (canPush) {
       _logger.finest(() => 'Sending out push ${pushEvent.ref}');
       pushEvent.send();
     } else {
@@ -335,6 +363,7 @@ class PhoenixChannel {
         pushBuffer.clear();
       })
       ..onReply('error', (response) {
+        if (_state == PhoenixChannelState.leaving) return;
         _logger.warning('Join message got error response: $response');
         _state = PhoenixChannelState.errored;
         if (socket.isConnected) {
@@ -384,6 +413,13 @@ class PhoenixChannel {
   }
 
   void _onMessage(Message message) {
+    if (_state == PhoenixChannelState.leaving &&
+        (message.event == PhoenixChannelEvent.close ||
+            message.event == PhoenixChannelEvent.error)) {
+      close();
+      _leavePush!.trigger(const PushResponse(status: 'ok'));
+      return;
+    }
     if (message.event == PhoenixChannelEvent.close) {
       _logger.finer('Closing channel $topic');
       _rejoinTimer?.cancel();
@@ -399,7 +435,11 @@ class PhoenixChannel {
         _startRejoinTimer();
       }
     } else if (message.event == PhoenixChannelEvent.reply) {
-      _controller.add(message.asReplyEvent());
+      final reply = message.asReplyEvent();
+      _controller.add(reply);
+      // A following phx_close can clear the waiters before the queued
+      // channel reply reaches this listener.
+      _waiters.remove(reply.event)?.complete(reply);
     }
 
     final waiter = _waiters[message.event];
