@@ -1,0 +1,199 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:mockito/mockito.dart';
+import 'package:phoenix_socket/phoenix_socket.dart';
+import 'package:test/test.dart';
+
+import 'mocks.dart';
+
+void main() {
+  late int opens;
+  late StreamController<String> lastStream;
+
+  MockWebSocketChannel transport(Uri uri) {
+    opens++;
+    final ws = MockWebSocketChannel();
+    final sink = MockWebSocketSink();
+    final incoming = StreamController<String>();
+    lastStream = incoming;
+    when(ws.sink).thenReturn(sink);
+    when(ws.stream).thenAnswer((_) => incoming.stream);
+    when(sink.add(any)).thenAnswer((call) {
+      final frame = jsonDecode(call.positionalArguments.first);
+      incoming.add(jsonEncode([null, frame[1], 'phoenix', 'phx_reply', {}]));
+    });
+    addTearDown(incoming.close);
+    return ws;
+  }
+
+  PhoenixSocket create([PhoenixSocketOptions? options]) {
+    final socket = PhoenixSocket(
+      'ws://localhost/socket/websocket',
+      webSocketChannelFactory: transport,
+      socketOptions: options,
+    );
+    addTearDown(socket.dispose);
+    return socket;
+  }
+
+  setUp(() => opens = 0);
+
+  test('connect after dispose reports a state error', () async {
+    final socket = create()..dispose();
+    await expectLater(socket.connect(), throwsStateError);
+    expect(opens, 0);
+  });
+
+  test('a parameter error reaches the caller and a later attempt can succeed',
+      () async {
+    final error = StateError('missing params');
+    var calls = 0;
+    final socket = create(PhoenixSocketOptions(dynamicParams: () async {
+      if (++calls == 1) throw error;
+      return {};
+    }));
+    await expectLater(socket.connect(), throwsA(same(error)));
+    expect(opens, 0);
+    expect(await socket.connect(), same(socket));
+    expect(opens, 1);
+  });
+
+  test('disposal while awaiting params prevents a transport from opening',
+      () async {
+    final params = Completer<Map<String, String>>();
+    final socket =
+        create(PhoenixSocketOptions(dynamicParams: () => params.future));
+    final connecting = socket.connect();
+    socket.dispose();
+    params.complete({});
+    await Future<void>.delayed(Duration.zero);
+    expect(opens, 0);
+    expect(await connecting, isNull);
+  });
+
+  test('disposal settles callers even when params are still pending', () async {
+    final params = Completer<Map<String, String>>();
+    final socket =
+        create(PhoenixSocketOptions(dynamicParams: () => params.future));
+    final connecting = socket.connect();
+    socket.dispose();
+    await expectLater(connecting, completion(isNull));
+    params.complete({});
+    expect(opens, 0);
+  });
+
+  test('concurrent callers share the same handshake', () async {
+    final socket = create();
+    final connections = await Future.wait([socket.connect(), socket.connect()]);
+    expect(connections, [socket, socket]);
+    expect(opens, 1);
+  });
+
+  test('a disposed socket no longer reports a connection', () async {
+    final socket = create();
+    await socket.connect();
+    socket.dispose();
+    expect(socket.isConnected, isFalse);
+    await expectLater(socket.connect(), throwsStateError);
+  });
+
+  test('failed params on automatic reconnect are sent to the error stream',
+      () async {
+    final error = StateError('unable to refresh');
+    var calls = 0;
+    final socket = create(PhoenixSocketOptions(
+        reconnectDelays: const [Duration.zero],
+        dynamicParams: () async {
+          if (++calls > 1) throw error;
+          return {};
+        }));
+    await socket.connect();
+    final failure = socket.errorStream.first;
+    await lastStream.close();
+    expect((await failure).error, same(error));
+    expect(opens, 1);
+    expect(socket.isConnected, isFalse);
+  });
+
+  for (final phase in [
+    'retry delay',
+    'transport readiness',
+    'initial heartbeat'
+  ]) {
+    test('dispose cancels the timer during $phase', () async {
+      final timers = <Timer>[];
+      final started = Completer<void>();
+      final ready = Completer<void>();
+      addTearDown(ready.complete);
+      final socket = PhoenixSocket(
+        'ws://localhost/socket/websocket',
+        socketOptions: PhoenixSocketOptions(
+          heartbeatTimeout: const Duration(seconds: 5),
+          reconnectDelays: const [Duration(minutes: 1)],
+        ),
+        webSocketChannelFactory: (uri) {
+          final ws = transport(uri);
+          switch (phase) {
+            case 'retry delay':
+              when(ws.ready)
+                  .thenAnswer((_) async => throw StateError('failed'));
+              break;
+            case 'transport readiness':
+              when(ws.ready).thenAnswer((_) => ready.future);
+              break;
+            case 'initial heartbeat':
+              final sink = ws.sink;
+              when(sink.add(any)).thenAnswer((_) {});
+              break;
+          }
+          return ws;
+        },
+      );
+      addTearDown(socket.dispose);
+      final attempt =
+          runZoned(socket.connect, zoneSpecification: ZoneSpecification(
+        createTimer: (self, parent, zone, duration, callback) {
+          final timer = parent.createTimer(zone, duration, callback);
+          timers.add(timer);
+          if (phase == 'transport readiness' ||
+              (phase == 'retry delay' &&
+                  duration >= const Duration(minutes: 1)) ||
+              (phase == 'initial heartbeat' &&
+                  duration == const Duration(seconds: 5))) {
+            started.complete();
+          }
+          return timer;
+        },
+      ));
+      await started.future;
+      socket.dispose();
+      await Future<void>.delayed(Duration.zero);
+      expect(timers.where((t) => t.isActive), isEmpty);
+      expect(await attempt, isNull);
+    });
+  }
+
+  test('an empty retry schedule disables automatic reconnect', () async {
+    final ws = MockWebSocketChannel();
+    final sink = MockWebSocketSink();
+    final incoming = StreamController<String>();
+    addTearDown(incoming.close);
+    when(ws.sink).thenReturn(sink);
+    when(ws.stream).thenAnswer((_) => incoming.stream);
+    when(ws.ready).thenAnswer((_) async => throw StateError('rejected'));
+    final socket = PhoenixSocket(
+      'ws://localhost/socket/websocket',
+      socketOptions: PhoenixSocketOptions(reconnectDelays: const []),
+      webSocketChannelFactory: (_) {
+        opens++;
+        return ws;
+      },
+    );
+    addTearDown(socket.dispose);
+    final error = socket.errorStream.first;
+    expect(await socket.connect(), isNull);
+    expect((await error).error, isA<StateError>());
+    expect(opens, 1);
+  });
+}
