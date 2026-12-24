@@ -181,8 +181,10 @@ class PhoenixSocket {
 
   /// Connects to the Phoenix backend, sharing one handshake across callers.
   ///
-  /// An explicit call skips a pending retry delay. A failure or timeout
-  /// while loading connection parameters is passed to the caller.
+  /// An explicit call skips a pending retry delay. Initial parameter failures
+  /// reach the caller. During retries, parameter timeouts are reported on
+  /// [errorStream] and the retry schedule continues. Other parameter errors
+  /// stop retries.
   /// Transport failures follow [PhoenixSocketOptions.reconnectDelays].
   /// Returns null if retries are disabled or the socket is disposed mid-attempt.
   Future<PhoenixSocket?> connect() async {
