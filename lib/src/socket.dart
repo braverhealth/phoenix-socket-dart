@@ -143,7 +143,9 @@ class PhoenixSocket {
   int _reconnectAttempts = 0;
 
   bool _shouldReconnect = true;
-  bool _reconnecting = false;
+  Completer<PhoenixSocket?>? _connecting;
+  Completer<void>? _retryWait;
+  Completer<Null>? _cancelWait;
 
   /// [Map] of topic names to [PhoenixChannel] instances being
   /// maintained and tracked by the socket.
@@ -177,90 +179,132 @@ class PhoenixSocket {
   /// Whether the underlying socket is connected of not.
   bool get isConnected => _ws != null && _socketState == SocketState.connected;
 
-  void _connect(Completer<PhoenixSocket?> completer) async {
-    if (_ws != null &&
-        (_socketState == SocketState.connected ||
-            _socketState == SocketState.connecting)) {
-      _logger.warning(
-          'Calling connect() on already connected or connecting socket.');
-      completer.complete(this);
-      return;
-    }
-
-    _shouldReconnect = true;
-
+  /// Connects to the Phoenix backend, sharing one handshake across callers.
+  ///
+  /// An explicit call skips a pending retry delay. Initial parameter failures
+  /// reach the caller. During retries, parameter timeouts are reported on
+  /// [errorStream] and the retry schedule continues. Other parameter errors
+  /// stop retries.
+  /// Transport failures follow [PhoenixSocketOptions.reconnectDelays].
+  /// Returns null if retries are disabled or the socket is disposed mid-attempt.
+  Future<PhoenixSocket?> connect() async {
     if (_disposed) {
       throw StateError('PhoenixSocket cannot connect after being disposed.');
     }
-
-    _mountPoint = await _buildMountPoint(_endpoint, _options);
-    _logger.finest(() => 'Attempting to connect to $_mountPoint');
-
-    try {
-      _ws = _webSocketChannelFactory != null
-          ? _webSocketChannelFactory!(_mountPoint)
-          : WebSocketChannel.connect(_mountPoint);
-
-      _ws!.stream
-          .where(_shouldPipeMessage)
-          .listen(_onSocketData, cancelOnError: true)
-        ..onError(_onSocketError)
-        ..onDone(_onSocketClosed);
-    } catch (error, stacktrace) {
-      _onSocketError(error, stacktrace);
+    if (_socketState == SocketState.closing) {
+      // Finish detaching the old transport before its replacement takes over.
+      _shouldReconnect = true;
+      _onSocketClosed();
     }
+    if (_connecting != null) {
+      _endRetryDelay();
+      return _connecting!.future;
+    }
+    if (isConnected) return this;
 
-    _reconnectAttempts++;
-    _socketState = SocketState.connecting;
+    _shouldReconnect = true;
+    return _startConnection();
+  }
 
+  Future<PhoenixSocket?> _startConnection({bool retry = false}) {
+    final pending = Completer<PhoenixSocket?>();
+    _connecting = pending;
+    unawaited(_connect(pending, retry));
+    return pending.future;
+  }
+
+  void _endRetryDelay() {
+    _retryWait?.complete();
+    _retryWait = null;
+  }
+
+  // A stalled parameter provider or transport must not block future attempts.
+  // Disposal interrupts the wait and cancels its timeout timer.
+  Future<T?> _waitForSetup<T>(Future<T> future) async {
+    final cancel = _cancelWait = Completer<Null>();
     try {
-      // Wait for the WebSocket to be ready before continuing. In case of a
-      // failure to connect, the future will complete with an error and will be
-      // caught.
-      await _ws!.ready.timeout(_options.timeout);
-
-      _socketState = SocketState.connected;
-
-      _logger.finest('Waiting for initial heartbeat roundtrip');
-      if (await _sendHeartbeat(ignorePreviousHeartbeat: true)) {
-        _stateStreamController.add(PhoenixSocketOpenEvent());
-        _logger.info('Socket open');
-        completer.complete(this);
-      } else {
-        throw PhoenixException();
-      }
-    } on TimeoutException catch (err, stackTrace) {
-      _logger.severe(
-          'Timed out waiting for WebSocket to be ready', err, stackTrace);
-      _closeSink();
-      _ws = null;
-      _socketState = SocketState.closed;
-      // Calling this method will trigger a reconnect
-      // making _shouldReconnect = false as we are manually calling _delayedReconnect()
-      _shouldReconnect = false;
-      _onSocketError(err, stackTrace);
-      completer.complete(_delayedReconnect());
-    } catch (err, stackTrace) {
-      _logger.severe('Raised Exception', err, stackTrace);
-      _closeSink();
-      _ws = null;
-      _socketState = SocketState.closed;
-
-      completer.complete(_delayedReconnect());
+      return await Future.any<T?>([future, cancel.future])
+          .timeout(_options.timeout);
+    } finally {
+      _cancelWait = null;
     }
   }
 
-  /// Attempts to make a WebSocket connection to the Phoenix backend.
-  ///
-  /// If the attempt fails, retries will be triggered at intervals specified
-  /// by retryAfterIntervalMS
-  Future<PhoenixSocket?> connect() async {
-    final completer = Completer<PhoenixSocket?>();
-    runZonedGuarded(
-      () => _connect(completer),
-      (error, stack) {},
-    );
-    return completer.future;
+  Future<void> _connect(Completer<PhoenixSocket?> pending, bool retry) async {
+    try {
+      // Keep the same future while retrying, including during the delay.
+      while (!_disposed) {
+        if (retry) {
+          if (!_shouldReconnect || _reconnects.isEmpty) break;
+          // A delayed future would keep its timer alive after disposal.
+          final delay = _retryWait = Completer<void>();
+          await delay.future.timeout(_reconnectDelay(), onTimeout: () {});
+          _retryWait = null;
+          if (_disposed) return;
+        }
+        try {
+          final uri =
+              await _waitForSetup(_buildMountPoint(_endpoint, _options));
+          if (uri == null || _disposed) return;
+          _mountPoint = uri;
+        } on TimeoutException catch (error, stack) {
+          if (!retry) rethrow;
+          if (_disposed) return;
+          _reconnectAttempts++;
+          _stateStreamController.add(
+            PhoenixSocketErrorEvent(error: error, stacktrace: stack),
+          );
+          continue;
+        }
+
+        if (await _open() && isConnected) {
+          _stateStreamController.add(PhoenixSocketOpenEvent());
+          _logger.info('Socket open');
+          pending.complete(this);
+          return;
+        }
+        retry = true;
+      }
+      if (!_disposed) pending.complete(null);
+    } catch (error, stack) {
+      if (!_disposed) pending.completeError(error, stack);
+    } finally {
+      _connecting = null;
+    }
+  }
+
+  Future<bool> _open() async {
+    _logger.finest(() => 'Attempting to connect to $_mountPoint');
+    _reconnectAttempts++;
+    _socketState = SocketState.connecting;
+    try {
+      final ws = _ws = _webSocketChannelFactory != null
+          ? _webSocketChannelFactory!(_mountPoint)
+          : WebSocketChannel.connect(_mountPoint);
+
+      ws.stream.where((data) => _ws == ws && _shouldPipeMessage(data)).listen(
+        _onSocketData,
+        cancelOnError: true,
+        onError: (Object error, StackTrace stack) {
+          if (_ws == ws) _onSocketError(error, stack);
+        },
+        onDone: () {
+          if (_ws == ws) _onSocketClosed();
+        },
+      );
+
+      await _waitForSetup(ws.ready);
+      if (_ws != ws) return false;
+      _socketState = SocketState.connected;
+
+      _logger.finest('Waiting for initial heartbeat roundtrip');
+      if (await _sendHeartbeat(ignorePreviousHeartbeat: true)) return true;
+      if (_ws == ws) _onSocketClosed();
+    } catch (error, stack) {
+      // The stream may already have reported the same failure as ready.
+      if (_socketState != SocketState.closed) _onSocketError(error, stack);
+    }
+    return false;
   }
 
   /// Close the underlying connection supporting the socket.
@@ -288,7 +332,13 @@ class PhoenixSocket {
     if (_disposed) return;
 
     _disposed = true;
+    _endRetryDelay();
+    _cancelWait?.complete();
+    _connecting?.complete(null);
+    _connecting = null;
     _ws?.sink.close();
+    _ws = null;
+    _socketState = SocketState.closed;
     _cancelHeartbeat();
 
     for (final sub in _subscriptions) {
@@ -296,6 +346,9 @@ class PhoenixSocket {
     }
     _subscriptions.clear();
 
+    // Also release the timeout on an unanswered heartbeat.
+    _pendingMessages.remove(_nextHeartbeatRef)?.completeError(
+        PhoenixException(socketClosed: PhoenixSocketCloseEvent()));
     _pendingMessages.clear();
 
     final disposedChannels = channels.values.toList();
@@ -502,6 +555,7 @@ class PhoenixSocket {
 
       return false;
     } catch (err, stacktrace) {
+      if (_disposed) return false;
       _logger.severe(
         '[phoenix_socket] Heartbeat message failed',
         err,
@@ -568,12 +622,21 @@ class PhoenixSocket {
   }
 
   void _onSocketClosed() {
-    if (_shouldReconnect) {
-      _delayedReconnect();
-    }
-
     if (_socketState == SocketState.closed) {
       return;
+    }
+
+    // A failure during the handshake is retried by the active connect loop.
+    if (_shouldReconnect && _connecting == null && _reconnects.isNotEmpty) {
+      unawaited(_startConnection(retry: true)
+          .catchError((Object error, StackTrace stack) {
+        if (!_disposed) {
+          _stateStreamController.add(
+            PhoenixSocketErrorEvent(error: error, stacktrace: stack),
+          );
+        }
+        return null;
+      }));
     }
 
     final ev = PhoenixSocketCloseEvent(
@@ -588,37 +651,23 @@ class PhoenixSocket {
       _stateStreamController.add(ev);
     }
 
-    if (_socketState == SocketState.closing) {
-      if (!_shouldReconnect) {
-        dispose();
-      }
+    if (_socketState == SocketState.closing && !_shouldReconnect) {
+      dispose();
       return;
-    } else {
-      _logger.info(
-        () => 'Socket closed with reason ${ev.reason} and code ${ev.code}',
-      );
-      _triggerChannelExceptions(exc);
     }
+    _nextHeartbeatRef = null;
+    // A requested reconnect also needs to release the first heartbeat and
+    // mark joined channels for rejoin on the next open event.
     _socketState = SocketState.closed;
+    _logger.info(
+      () => 'Socket closed with reason ${ev.reason} and code ${ev.code}',
+    );
+    _triggerChannelExceptions(exc);
 
     for (final completer in _pendingMessages.values) {
       completer.completeError(exc);
     }
     _pendingMessages.clear();
-  }
-
-  Future<PhoenixSocket?> _delayedReconnect() async {
-    if (_reconnecting) return null;
-
-    _reconnecting = true;
-    await Future.delayed(_reconnectDelay());
-
-    if (!_disposed) {
-      _reconnecting = false;
-      return connect();
-    }
-
-    return null;
   }
 
   Duration _reconnectDelay() {

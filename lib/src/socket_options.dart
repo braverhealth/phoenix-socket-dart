@@ -22,7 +22,8 @@ class PhoenixSocketOptions {
 
     /// The list of delays between reconnection attempts.
     ///
-    /// The last duration will be repeated until it works.
+    /// The last duration is repeated until the connection succeeds.
+    /// Pass an empty list to disable automatic retries.
     this.reconnectDelays = const [
       Duration.zero,
       Duration(milliseconds: 1000),
@@ -60,7 +61,8 @@ class PhoenixSocketOptions {
   final Duration _heartbeat;
   final Duration _heartbeatTimeout;
 
-  /// Duration after which a request is assumed to have timed out.
+  /// Timeout applied separately to parameter loading and WebSocket readiness.
+  /// Also the default timeout for channel requests.
   Duration get timeout => _timeout;
 
   /// Duration between heartbeats
@@ -71,7 +73,7 @@ class PhoenixSocketOptions {
   /// duration, the connection is considered lost.
   Duration get heartbeatTimeout => _heartbeatTimeout;
 
-  /// Optional list of Duration between reconnect attempts
+  /// Delays between reconnect attempts. An empty list disables retries.
   final List<Duration> reconnectDelays;
 
   /// Parameters sent to your Phoenix backend on connection.
