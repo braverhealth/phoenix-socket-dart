@@ -1,8 +1,5 @@
 // ignore_for_file: public_member_api_docs
 
-// TODO: This is a very much a non-tested port of the javascript code!
-//       Feel free to test, improve and make a pull request.
-
 import 'dart:async';
 
 import 'channel.dart';
@@ -46,9 +43,7 @@ class PhoenixPresence {
   }) {
     // Listens to new messages on the [channel] matching [eventNames]
     // and processes them according to [_onMessage].
-    _subscription = channel.messages
-        .where((message) => eventNames.containsValue(message.event.value))
-        .listen(_onMessage);
+    _subscription = channel.messages.listen(_onMessage);
   }
 
   /// A Phoenix Channel which implements
@@ -144,22 +139,16 @@ class PhoenixPresence {
   /// Generates a "state" map with [Presence] objects
   /// from a serialized message payload.
   Map<String, Presence> _decodeStateFromPayload(Map<String, dynamic> payload) {
-    return payload.map(
-        (key, metas) => MapEntry(key, Presence.fromJson(key, {key: metas})));
+    return payload
+        .map((key, _) => MapEntry(key, Presence.fromJson(key, payload)));
   }
 
   /// Generates a "diff" map with [Presence] objects
   /// from a serialized message payload.
   Map<String, Map<String, Presence>> _decodeDiffFromPayload(
       Map<String, dynamic> payload) {
-    return payload.map((key, presence) {
-      if ((presence as Map).isEmpty) {
-        return MapEntry(key, <String, Presence>{});
-      }
-      final presenceKey = (presence as Map<String, dynamic>).keys.first;
-      return MapEntry(
-          key, {presenceKey: Presence.fromJson(presenceKey, presence)});
-    });
+    return payload.map((key, presences) => MapEntry(key,
+        _decodeStateFromPayload((presences as Map).cast<String, dynamic>())));
   }
 
   ///  Used to sync the list of presences on the server
@@ -221,18 +210,20 @@ class PhoenixPresence {
     final joins = diff['joins'] ?? {};
     final leaves = diff['leaves'] ?? {};
 
-    _map(joins, (key, newPresence) {
+    joins.forEach((key, newPresence) {
       final currentPresence = state[key];
-      state[key] = newPresence;
+      // The callback receives the delta, while state retains all devices.
+      final merged = newPresence.clone();
       if (currentPresence != null) {
-        final joinedRefs = (state[key]!.metas).map((m) => m.phxRef).toSet();
+        final joinedRefs = merged.metas.map((m) => m.phxRef).toSet();
         final curMetas = (currentPresence.metas)
             .where((m) => !joinedRefs.contains(m.phxRef));
-        (state[key]!.metas).insertAll(0, curMetas);
+        merged.metas.insertAll(0, curMetas);
       }
+      state[key] = merged;
       onJoin(key, currentPresence, newPresence);
     });
-    _map(leaves, (key, leftPresence) {
+    leaves.forEach((key, leftPresence) {
       final currentPresence = state[key];
       if (currentPresence == null) return;
       final refsToRemove = (leftPresence.metas).map((m) => m.phxRef).toSet();
@@ -280,18 +271,10 @@ class Presence {
   /// A list of all events metadatas for this Presence [key].
   List<PhoenixPresenceMeta> metas;
 
-  Presence clone() {
-    final json = _toJson();
-    final key = json.keys.first;
-    return Presence.fromJson(key, json);
-  }
+  Presence._(this.key, this.metas);
 
-  Map<String, dynamic> _toJson() {
-    final json = <String, dynamic>{};
-    json[key] = <String, dynamic>{};
-    json[key]['metas'] = metas.map((meta) => meta._toJson()).toList();
-    return json;
-  }
+  Presence clone() =>
+      Presence._(key, metas.map((meta) => meta.clone()).toList());
 }
 
 /// Class that encapsulate the various metadata for a [Presence] event.
@@ -312,10 +295,5 @@ class PhoenixPresenceMeta {
   final String phxRef;
 
   /// Clones a [PhoenixPresenceMeta] object
-  PhoenixPresenceMeta clone() {
-    final json = _toJson();
-    return PhoenixPresenceMeta.fromJson(json);
-  }
-
-  Map<String, dynamic> _toJson() => data;
+  PhoenixPresenceMeta clone() => PhoenixPresenceMeta.fromJson(data);
 }
