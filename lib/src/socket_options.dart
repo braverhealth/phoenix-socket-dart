@@ -61,7 +61,8 @@ class PhoenixSocketOptions {
   final Duration _heartbeat;
   final Duration _heartbeatTimeout;
 
-  /// Duration after which a request is assumed to have timed out.
+  /// Timeout applied separately to parameter loading and WebSocket readiness.
+  /// Also the default timeout for channel requests.
   Duration get timeout => _timeout;
 
   /// Duration between heartbeats

@@ -144,7 +144,8 @@ class PhoenixSocket {
 
   bool _shouldReconnect = true;
   Completer<PhoenixSocket?>? _connecting;
-  Completer<void>? _cancelWait;
+  Completer<void>? _retryWait;
+  Completer<Null>? _cancelWait;
 
   /// [Map] of topic names to [PhoenixChannel] instances being
   /// maintained and tracked by the socket.
@@ -180,14 +181,18 @@ class PhoenixSocket {
 
   /// Connects to the Phoenix backend, sharing one handshake across callers.
   ///
-  /// A failure to obtain connection parameters is passed to the caller.
+  /// An explicit call skips a pending retry delay. A failure or timeout
+  /// while loading connection parameters is passed to the caller.
   /// Transport failures follow [PhoenixSocketOptions.reconnectDelays].
   /// Returns null if retries are disabled or the socket is disposed mid-attempt.
   Future<PhoenixSocket?> connect() async {
     if (_disposed) {
       throw StateError('PhoenixSocket cannot connect after being disposed.');
     }
-    if (_connecting != null) return _connecting!.future;
+    if (_connecting != null) {
+      _endRetryDelay();
+      return _connecting!.future;
+    }
     if (isConnected) return this;
 
     _shouldReconnect = true;
@@ -201,6 +206,23 @@ class PhoenixSocket {
     return pending.future;
   }
 
+  void _endRetryDelay() {
+    _retryWait?.complete();
+    _retryWait = null;
+  }
+
+  // A stalled parameter provider or transport must not block future attempts.
+  // Disposal interrupts the wait and cancels its timeout timer.
+  Future<T?> _waitForSetup<T>(Future<T> future) async {
+    final cancel = _cancelWait = Completer<Null>();
+    try {
+      return await Future.any<T?>([future, cancel.future])
+          .timeout(_options.timeout);
+    } finally {
+      _cancelWait = null;
+    }
+  }
+
   Future<void> _connect(Completer<PhoenixSocket?> pending, bool retry) async {
     try {
       // Keep the same future while retrying, including during the delay.
@@ -208,13 +230,14 @@ class PhoenixSocket {
         if (retry) {
           if (!_shouldReconnect || _reconnects.isEmpty) break;
           // A delayed future would keep its timer alive after disposal.
-          final cancel = _cancelWait = Completer<void>();
-          await cancel.future.timeout(_reconnectDelay(), onTimeout: () {});
-          _cancelWait = null;
+          final delay = _retryWait = Completer<void>();
+          await delay.future.timeout(_reconnectDelay(), onTimeout: () {});
+          _retryWait = null;
           if (_disposed) return;
         }
-        _mountPoint = await _buildMountPoint(_endpoint, _options);
-        if (_disposed) return;
+        final uri = await _waitForSetup(_buildMountPoint(_endpoint, _options));
+        if (uri == null || _disposed) return;
+        _mountPoint = uri;
 
         if (await _open() && isConnected) {
           _stateStreamController.add(PhoenixSocketOpenEvent());
@@ -252,12 +275,7 @@ class PhoenixSocket {
         },
       );
 
-      final cancel = _cancelWait = Completer<void>();
-      try {
-        await Future.any([ws.ready, cancel.future]).timeout(_options.timeout);
-      } finally {
-        _cancelWait = null;
-      }
+      await _waitForSetup(ws.ready);
       if (_ws != ws) return false;
       _socketState = SocketState.connected;
 
@@ -298,6 +316,7 @@ class PhoenixSocket {
     if (_disposed) return;
 
     _disposed = true;
+    _endRetryDelay();
     _cancelWait?.complete();
     _connecting?.complete(null);
     _connecting = null;
@@ -615,19 +634,17 @@ class PhoenixSocket {
       _stateStreamController.add(ev);
     }
 
-    if (_socketState == SocketState.closing) {
-      _socketState = SocketState.closed;
-      if (!_shouldReconnect) {
-        dispose();
-      }
+    if (_socketState == SocketState.closing && !_shouldReconnect) {
+      dispose();
       return;
-    } else {
-      _logger.info(
-        () => 'Socket closed with reason ${ev.reason} and code ${ev.code}',
-      );
-      _triggerChannelExceptions(exc);
     }
+    // A requested reconnect also needs to release the first heartbeat and
+    // mark joined channels for rejoin on the next open event.
     _socketState = SocketState.closed;
+    _logger.info(
+      () => 'Socket closed with reason ${ev.reason} and code ${ev.code}',
+    );
+    _triggerChannelExceptions(exc);
 
     for (final completer in _pendingMessages.values) {
       completer.completeError(exc);

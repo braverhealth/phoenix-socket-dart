@@ -116,6 +116,63 @@ void main() {
     expect(socket.isConnected, isFalse);
   });
 
+  test('manual calls interrupt a retry delay and share the next connection',
+      () async {
+    final socket = create(
+        PhoenixSocketOptions(reconnectDelays: const [Duration(minutes: 1)]));
+    await socket.connect();
+    final closed = socket.closeStream.first;
+    await lastStream.close();
+    await closed;
+
+    final retry = Future.wait([socket.connect(), socket.connect()]);
+    expect(await retry.timeout(const Duration(seconds: 2)), [socket, socket]);
+    expect(opens, 2);
+  });
+
+  test('closing during the initial heartbeat releases it before retrying',
+      () async {
+    final sent = Completer<void>();
+    final socket = PhoenixSocket(
+      'ws://localhost/socket/websocket',
+      socketOptions: PhoenixSocketOptions(
+        heartbeatTimeout: const Duration(minutes: 1),
+        reconnectDelays: const [Duration.zero],
+      ),
+      webSocketChannelFactory: (uri) {
+        final ws = transport(uri);
+        if (opens == 1) {
+          final sink = ws.sink;
+          when(sink.add(any)).thenAnswer((_) => sent.complete());
+          when(sink.close(any, any)).thenAnswer((_) => lastStream.close());
+        }
+        return ws;
+      },
+    );
+    addTearDown(socket.dispose);
+    final attempt = socket.connect();
+    await sent.future;
+    socket.close(null, null, true);
+    expect(await attempt.timeout(const Duration(seconds: 3)), same(socket));
+    expect(opens, 2);
+  });
+
+  test('stalled dynamic parameters time out and allow a fresh attempt',
+      () async {
+    final stalled = Completer<Map<String, String>>();
+    var calls = 0;
+    final socket = create(PhoenixSocketOptions(
+      dynamicParams: () async =>
+          ++calls == 1 ? await stalled.future : <String, String>{},
+      timeout: const Duration(milliseconds: 100),
+    ));
+    await expectLater(socket.connect(), throwsA(isA<TimeoutException>()));
+    expect(await socket.connect(), same(socket));
+    stalled.complete({});
+    await Future<void>.delayed(Duration.zero);
+    expect(opens, 1);
+  });
+
   for (final phase in [
     'retry delay',
     'transport readiness',
@@ -156,7 +213,7 @@ void main() {
         createTimer: (self, parent, zone, duration, callback) {
           final timer = parent.createTimer(zone, duration, callback);
           timers.add(timer);
-          if (phase == 'transport readiness' ||
+          if ((phase == 'transport readiness' && opens == 1) ||
               (phase == 'retry delay' &&
                   duration >= const Duration(minutes: 1)) ||
               (phase == 'initial heartbeat' &&
