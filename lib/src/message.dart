@@ -12,7 +12,7 @@ class Message {
   /// Given a parsed JSON coming from the backend, yield
   /// a [Message] instance.
   factory Message.fromJson(List<dynamic> parts) {
-    _logger.finest('Message decoded from $parts');
+    _logger.finest(() => 'Message decoded from $parts');
     return Message(
       joinRef: parts[0],
       ref: parts[1],
@@ -102,7 +102,7 @@ class Message {
       event.value,
       payload,
     ];
-    _logger.finest('Message encoded to $parts');
+    _logger.finest(() => 'Message encoded to $parts');
     return parts;
   }
 

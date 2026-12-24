@@ -51,7 +51,7 @@ class MessagePackCodec {
       // by String.fromCharCodes through a text frame.
       final encoded = base64.encode(bytes);
 
-      _logger.finest('Encoded MessagePack: ${bytes.length} bytes');
+      _logger.finest(() => 'Encoded MessagePack: ${bytes.length} bytes');
       return encoded;
     } catch (e, stackTrace) {
       _logger.severe('MessagePack encoding error', e, stackTrace);
@@ -76,7 +76,7 @@ class MessagePackCodec {
       // Deserialize from MessagePack
       final decoded = _normalizeDecodedValue(deserialize(bytes));
 
-      _logger.finest('Decoded MessagePack: $decoded');
+      _logger.finest(() => 'Decoded MessagePack: $decoded');
       return decoded;
     } catch (e, stackTrace) {
       _logger.severe('MessagePack decoding error', e, stackTrace);
@@ -98,7 +98,7 @@ class MessagePackCodec {
       }
 
       final bytes = serialize(data);
-      _logger.finest('Encoded MessagePack binary: ${bytes.length} bytes');
+      _logger.finest(() => 'Encoded MessagePack binary: ${bytes.length} bytes');
       return bytes;
     } catch (e, stackTrace) {
       _logger.severe('MessagePack binary encoding error', e, stackTrace);
@@ -117,7 +117,7 @@ class MessagePackCodec {
       }
 
       final decoded = _normalizeDecodedValue(deserialize(bytes));
-      _logger.finest('Decoded MessagePack binary: $decoded');
+      _logger.finest(() => 'Decoded MessagePack binary: $decoded');
       return decoded;
     } catch (e, stackTrace) {
       _logger.severe('MessagePack binary decoding error', e, stackTrace);
