@@ -188,6 +188,8 @@ class PhoenixChannel {
   }
 
   /// Leave this channel.
+  ///
+  /// A pending join and unsent pushes receive an error response.
   Push leave({Duration? timeout}) {
     _joinPush.cancelTimeout();
     _rejoinTimer?.cancel();
@@ -202,7 +204,25 @@ class PhoenixChannel {
       timeout: timeout ?? _timeout,
     );
 
-    if (!socket.isConnected || prevState != PhoenixChannelState.joined) {
+    final joining = prevState == PhoenixChannelState.joining;
+    if (joining || prevState == PhoenixChannelState.errored) {
+      const cancelled = PushResponse(
+        status: 'error',
+        response: {'reason': 'left channel'},
+      );
+      // A late join reply must not overwrite the cancellation.
+      if (joining) _waiters.remove(_joinPush.replyEvent);
+      if (joining || !_joinPush.sent) _joinPush.trigger(cancelled);
+      for (final push in pushBuffer) {
+        push.trigger(cancelled);
+      }
+      pushBuffer.clear();
+    }
+
+    // A join in flight can still succeed on the server. Send its matching
+    // leave and keep routing replies until the server acknowledges it.
+    if (!socket.isConnected ||
+        (!joining && prevState != PhoenixChannelState.joined)) {
       currentLeavePush.trigger(PushResponse(status: 'ok'));
       close();
     } else {
@@ -337,6 +357,7 @@ class PhoenixChannel {
         pushBuffer.clear();
       })
       ..onReply('error', (response) {
+        if (_state == PhoenixChannelState.leaving) return;
         _logger.warning('Join message got error response: $response');
         _state = PhoenixChannelState.errored;
         if (socket.isConnected) {
@@ -401,7 +422,11 @@ class PhoenixChannel {
         _startRejoinTimer();
       }
     } else if (message.event == PhoenixChannelEvent.reply) {
-      _controller.add(message.asReplyEvent());
+      final reply = message.asReplyEvent();
+      _controller.add(reply);
+      // A following phx_close can clear the waiters before the queued
+      // channel reply reaches this listener.
+      _waiters.remove(reply.event)?.complete(reply);
     }
 
     final waiter = _waiters[message.event];

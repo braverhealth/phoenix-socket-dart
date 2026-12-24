@@ -66,12 +66,26 @@ void main() {
     ]);
   });
 
+  test('a reply reaches its waiter even if a close is already queued',
+      () async {
+    final channel = socket.addChannel(topic: 'room');
+    final reply = channel.onPushReply(PhoenixChannelEvent.replyFor('1'));
+    channel.trigger(Message(
+      event: PhoenixChannelEvent.reply,
+      ref: '1',
+      payload: const {'status': 'ok'},
+    ));
+    channel.trigger(Message(event: PhoenixChannelEvent.close));
+    expect((await reply).payload['status'], 'ok');
+  });
+
   test('leaving offline releases the channel and lets the topic reopen',
       () async {
     final old = socket.addChannel(topic: 'room');
-    old.join();
+    final join = old.join().future;
     final closed = old.messages.drain<void>();
     expect((await old.leave().future).isOk, isTrue);
+    expect((await join).isError, isTrue);
     expect(socket.channels, isEmpty);
     await closed;
     final next = socket.addChannel(topic: 'room');
