@@ -312,6 +312,7 @@ class PhoenixPresence<T> {
     for (final key in {...before.keys, ...next.keys}) {
       final previous = before[key];
       final current = next[key];
+      if (identical(previous, current)) continue;
       if (presenceJsonEquals(previous?.toJson(), current?.toJson())) continue;
       _changes.add(PresenceChange(
         key: key,
