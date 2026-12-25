@@ -367,6 +367,37 @@ void main() {
     await sub.cancel();
   });
 
+  test('a mixed diff emits only the change to an existing device', () async {
+    Json device(String status) => {
+          'metas': [
+            {'phx_ref': 'c', 'status': status}
+          ]
+        };
+    channel.emitState({
+      'untouched': entry(['a']),
+      'duplicate': entry(['b']),
+      'updated': device('away'),
+    });
+    final before = presence.state;
+    final changes = <PresenceChange<Json>>[];
+    final sub = presence.changes.listen(changes.add);
+    addTearDown(sub.cancel);
+
+    channel.diff(joins: {
+      'duplicate': entry(['b']),
+      'updated': device('online'),
+    });
+    await flush();
+
+    expect(presence.state['untouched'], same(before['untouched']));
+    final change = changes.single;
+    expect(change.key, 'updated');
+    expect(change.before!.metas.single.data['status'], 'away');
+    expect(change.after!.metas.single.data['status'], 'online');
+    expect(change.joined, isEmpty);
+    expect(change.left, isEmpty);
+  });
+
   test('unchanged state, duplicate joins and unknown leaves emit no changes',
       () async {
     channel.emitState({
