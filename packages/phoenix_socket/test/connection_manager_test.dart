@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:logging/logging.dart';
 import 'package:phoenix_socket/src/connection_manager/connection_manager.dart';
 import 'package:phoenix_socket/src/connection_manager/state.dart';
 import 'package:phoenix_socket/src/events.dart';
@@ -28,6 +29,36 @@ ConnectionManager managerFor(FakeTransport transport) {
 Future<void> flushEvents() => Future<void>.delayed(Duration.zero);
 
 void main() {
+  for (final enabled in [false, true]) {
+    test('ignored events are formatted only with fine logging ($enabled)',
+        () async {
+      final previous = Logger.root.level;
+      Logger.root.level = enabled ? Level.FINE : Level.INFO;
+      addTearDown(() => Logger.root.level = previous);
+      final records = <LogRecord>[];
+      final subscription = Logger.root.onRecord.listen(records.add);
+      addTearDown(subscription.cancel);
+
+      final transport = FakeTransport(readyImmediately: true);
+      final manager = managerFor(transport);
+      await manager.connect(options);
+      final failure = _WriteFailure();
+      transport.onSend = (_) {
+        // Closing first makes the subsequent ChannelError an ignored event.
+        manager.close();
+        throw failure;
+      };
+      manager
+          .sendMessage(Message(event: PhoenixChannelEvent.custom('request')));
+      await flushEvents();
+
+      expect(failure.formatted, enabled);
+      const ignored = 'Ignored event ChannelError(write failed)';
+      expect(
+          records.where((r) => r.message == ignored).length, enabled ? 1 : 0);
+    });
+  }
+
   group('connection cancellation', () {
     test('close before the connect event starts prevents transport creation',
         () async {
@@ -449,4 +480,14 @@ void main() {
       expect(manager.currentState, isA<DisconnectedState>());
     });
   });
+}
+
+class _WriteFailure implements Exception {
+  bool formatted = false;
+
+  @override
+  String toString() {
+    formatted = true;
+    return 'write failed';
+  }
 }

@@ -59,7 +59,7 @@ class ConnectionManager {
     _eventSubject.stream.asyncMap(_handleEvent).listen((result) {
       final (event, newState, generation) = result;
       if (newState == null || !_isActive(generation)) {
-        _logger.fine('Ignored event $event');
+        _logger.fine(() => 'Ignored event $event');
         return;
       }
 
